@@ -15,8 +15,10 @@ import path, { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runExternalize } from '../../packages/squad-cli/src/cli/commands/externalize.js';
 import { createStateMcpSession } from '../../packages/squad-cli/src/cli/commands/state-mcp.js';
+import { createMcpBackend } from '../../packages/squad-cli/src/cli/core/backend-mcp.js';
 import { runMemoryCommand } from '../../packages/squad-cli/src/cli/commands/memory.js';
 import { checkSquadStateBridge } from '../../packages/squad-cli/src/cli/commands/doctor.js';
+import { DefaultHarnessRegistry } from '@bradygaster/squad-sdk/backend';
 
 type JsonRpcMessage = {
   jsonrpc: '2.0';
@@ -236,5 +238,62 @@ describe('squad_state MCP bridge with externalized state (#2625)', () => {
     const session = createStateMcpSession(repo, msg => messages.push(msg as JsonRpcMessage));
     const healthText = await callTool(session, messages, 'squad_state_health');
     expect(healthText).toContain(`Team squad dir: ${join(repo, '.squad')}`);
+  });
+
+  it('honors project-local .squad-workstream activation while writing decisions to external workstream inbox', async () => {
+    const repo = createRepoWithSquad();
+    const projectKey = `ext-ws-${path.basename(repo)}`;
+    const extDir = trackExternalDir(repo, projectKey);
+    runExternalize(repo, projectKey);
+
+    mkdirSync(join(extDir, 'workstreams', 'active', 'alpha', 'decisions', 'inbox'), { recursive: true });
+    mkdirSync(join(extDir, 'workstreams', 'active', 'beta', 'decisions', 'inbox'), { recursive: true });
+    writeFileSync(join(repo, '.squad-workstream'), 'beta\n');
+
+    const prevEnv = process.env['SQUAD_WORKSTREAM'];
+    delete process.env['SQUAD_WORKSTREAM'];
+    try {
+      const messages: JsonRpcMessage[] = [];
+      const session = createStateMcpSession(repo, msg => messages.push(msg as JsonRpcMessage));
+      await callTool(session, messages, 'squad_decide', {
+        author: 'tester',
+        summary: 'Use beta workstream inbox',
+        body: 'Verify repository-local .squad-workstream routes into the externalized workstream.',
+      });
+    } finally {
+      if (prevEnv !== undefined) process.env['SQUAD_WORKSTREAM'] = prevEnv;
+    }
+
+    const betaInbox = join(extDir, 'workstreams', 'active', 'beta', 'decisions', 'inbox');
+    const rootInbox = join(extDir, 'decisions', 'inbox');
+    expect(readdirSync(betaInbox).length).toBeGreaterThan(0);
+    expect(readdirSync(rootInbox)).toEqual([]);
+    expect(existsSync(join(repo, '.squad', 'decisions'))).toBe(false);
+  });
+
+  it('stores experimental local backend conversations and harness state externally while keeping harness cwd at repo root', async () => {
+    const repo = createRepoWithSquad();
+    const projectKey = `ext-backend-${path.basename(repo)}`;
+    const extDir = trackExternalDir(repo, projectKey);
+    runExternalize(repo, projectKey);
+
+    const harnessCalls: Array<{ repoRoot: string; stateDir: string }> = [];
+    const backend = createMcpBackend(
+      repo,
+      { ...process.env, SQUAD_BACKEND_HARNESSES: 'none' },
+      undefined,
+      (repoRoot, stateDir) => {
+        harnessCalls.push({ repoRoot, stateDir });
+        return new DefaultHarnessRegistry();
+      },
+    );
+
+    const convo = await backend.createConversation({ title: 'Externalized backend check' });
+    expect(convo.conversationId).toBeTruthy();
+    expect(harnessCalls).toHaveLength(1);
+    expect(path.resolve(harnessCalls[0]!.repoRoot)).toBe(path.resolve(repo));
+    expect(path.resolve(harnessCalls[0]!.stateDir)).toBe(path.resolve(join(extDir, 'backend', 'harnesses')));
+    expect(existsSync(join(extDir, 'backend'))).toBe(true);
+    expect(existsSync(join(repo, '.squad', 'backend'))).toBe(false);
   });
 });
